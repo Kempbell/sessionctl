@@ -27,7 +27,7 @@ sessionctl is a registry plus a CLI, `sessions`, for the Claude Code sessions a 
 
 ## Working on the code
 
-The tool is one file, `bin/sessions`: Python 3.11 or newer, standard library only, no dependencies. Keep it one file. `docs/CONFIG.md` is the standard for the config file, so a change to what the config holds or how it is read changes that page in the same commit. `docs/HOW-IT-WORKS.md` lists every Claude Code internal the tool reads and everything it writes; keep it complete when you add one.
+The tool is one file, `bin/sessions`: Python 3.11 or newer, standard library only, no dependencies. Keep it one file. It runs on Linux and macOS: everything that reads the process table goes through the helpers under `process helpers`, which branch on `DARWIN`, so keep platform code there. `docs/CONFIG.md` is the standard for the config file, so a change to what the config holds or how it is read changes that page in the same commit. `docs/HOW-IT-WORKS.md` lists every Claude Code internal the tool reads and everything it writes; keep it complete when you add one.
 
 Test `init` without touching the user's real config, with a temp home holding fake config dirs:
 
@@ -39,4 +39,4 @@ HOME=$H SESSIONS_CONFIG=$H/cfg/config.toml bin/sessions init --yes
 HOME=$H SESSIONS_CONFIG=$H/cfg/config.toml bin/sessions doctor
 ```
 
-The accounts of `claude` processes already running still show up, since init reads them from `/proc`. Never run `sessions init --yes` or `--force` against the real `~/.config/claude-sessions/config.toml` while you work on the code. `python3 -m py_compile bin/sessions` and `bin/sessions --help` are the quick checks.
+The accounts of `claude` processes already running still show up, since init reads them from the process table. Never run `sessions init --yes` or `--force` against the real `~/.config/claude-sessions/config.toml` while you work on the code. `python3 -m py_compile bin/sessions` and `bin/sessions --help` are the quick checks.

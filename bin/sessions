@@ -6,25 +6,37 @@ config file, ~/.config/claude-sessions/config.toml or $SESSIONS_CONFIG (format:
 docs/CONFIG.md; `sessions init` writes it), and are never mixed in one listing. Pick
 one with --profile or SESSIONS_PROFILE. Read-only toward live sessions: never kills,
 signals or messages a claude process it did not start, and reads only per-session
-metadata (state files, /proc), never transcripts or session contents.
+metadata (state files, /proc on Linux, sysctl and ps on macOS), never transcripts or
+session contents.
 """
 import argparse
+import calendar
+import ctypes
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.exit(f"sessions needs Python 3.11 or newer (for tomllib); {sys.executable} is "
+             f"{sys.version.split()[0]}")
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 NAME = "sessionctl"        # the project's name; the command itself stays `sessions`
 HOME = Path.home()
-SOCK_DIR = Path(f"/run/user/{os.getuid()}/cc-socks")
+DARWIN = sys.platform == "darwin"
+# Each session process creates <pid>.sock here: under /run/user/<uid> on Linux, /tmp on macOS.
+SOCK_DIR = Path("/tmp/cc-socks") if DARWIN else Path(f"/run/user/{os.getuid()}/cc-socks")
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = HOME / ".config" / "claude-sessions" / "config.toml"
 PROFILE_KEYS = ("config_dir", "registry", "charters", "launcher")
@@ -52,11 +64,19 @@ class Profile:
 
 
 @dataclass(frozen=True)
+class Host:
+    name: str
+    ssh: str                 # ssh destination: a Host from ~/.ssh/config, or user@host
+    sessions: str            # how a non-interactive ssh shell there runs this tool
+
+
+@dataclass(frozen=True)
 class Config:
     path: Path
     default_profile: str
     profiles: dict           # name -> Profile, in file order
     terminal: str            # tab template with {cmd}; "" = print the command instead
+    hosts: dict              # name -> Host, other machines `send --host` reaches
 
 
 CONFIG = None                # set by main()
@@ -132,7 +152,19 @@ def load_config(path):
                          required=False)
     if command and "{cmd}" not in command:
         config_error(path, "[terminal] command must contain {cmd}")
-    return Config(path, default, profiles, command)
+    hosts = raw.get("hosts", {})
+    if not isinstance(hosts, dict):
+        config_error(path, "hosts must be [hosts.<name>] tables")
+    return Config(path, default, profiles, command,
+                  {name: parse_host(path, name, t) for name, t in hosts.items()})
+
+
+def parse_host(path, name, t):
+    where = f"[hosts.{name}]"
+    if not isinstance(t, dict):
+        config_error(path, f"{where} must be a table")
+    return Host(name, string_key(path, t, where, "ssh"),
+                string_key(path, t, where, "sessions", required=False) or "sessions")
 
 
 def or_list(names):
@@ -159,14 +191,45 @@ def private_dir(d):
         os.chmod(d, 0o700)
 
 
-# ---------------------------------------------------------------- /proc helpers
+# ------------------------------------------------------------- process helpers
+# Linux reads /proc. macOS has no /proc: sysctl KERN_PROCARGS2 gives a process's argv and
+# environment (own processes only), libproc its cwd, and ps its start time and tty.
 
 def pid_alive(pid):
-    return Path(f"/proc/{pid}").exists()
+    if not DARWIN:
+        return Path(f"/proc/{pid}").exists()
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)                             # signal 0: existence check, nothing sent
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def all_pids():
+    if not DARWIN:
+        return [int(p.name) for p in Path("/proc").iterdir() if p.name.isdigit()]
+    r = subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True)
+    return [int(p) for p in r.stdout.split() if p.isdigit()]
+
+
+def ps_field(pid, field):
+    """One ps column for pid, whitespace collapsed; times in UTC and the C locale, as
+    Claude Code writes procStart on macOS."""
+    env = dict(os.environ, TZ="UTC", LC_ALL="C")
+    r = subprocess.run(["ps", "-o", f"{field}=", "-p", str(pid)],
+                       capture_output=True, text=True, env=env)
+    return " ".join(r.stdout.split())
 
 
 def proc_start(pid):
-    """Field 22 of /proc/<pid>/stat (start time in clock ticks), as a string."""
+    """The start time Claude Code records as procStart, as a string: field 22 of
+    /proc/<pid>/stat (clock ticks) on Linux, `ps -o lstart` in UTC on macOS."""
+    if DARWIN:
+        return ps_field(pid, "lstart") or None
     try:
         raw = Path(f"/proc/{pid}/stat").read_text()
     except OSError:
@@ -175,14 +238,51 @@ def proc_start(pid):
     return rest[19] if len(rest) > 19 else None
 
 
+_LIBC = None
+
+
+def darwin_procargs(pid):
+    """(argv, environment lines) of a process from sysctl KERN_PROCARGS2, or None when it
+    cannot be read (gone, or another user's). The buffer is: argc, the exec path and its
+    NUL padding, argc NUL-terminated args, then the environment up to an empty string."""
+    global _LIBC
+    _LIBC = _LIBC or ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)            # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(os.sysconf("SC_ARG_MAX"))
+    buf = ctypes.create_string_buffer(size.value)
+    if _LIBC.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return None
+    raw = buf.raw[:size.value]
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    pos = raw.find(b"\0", 4)
+    while 0 <= pos < len(raw) and raw[pos] == 0:
+        pos += 1
+    if pos < 0:
+        return None
+    parts = raw[pos:].split(b"\0")
+    argv = [a.decode(errors="replace") for a in parts[:argc]]
+    env = []
+    for item in parts[argc:]:
+        if not item:
+            break
+        env.append(item)
+    return argv, env
+
+
 def proc_env_keys(pid, keys):
     """Return only the requested environment variables of a process."""
-    try:
-        raw = Path(f"/proc/{pid}/environ").read_bytes()
-    except OSError:
-        return None
+    if DARWIN:
+        args = darwin_procargs(pid)
+        if args is None:
+            return None
+        items = args[1]
+    else:
+        try:
+            items = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            return None
     out = {}
-    for item in raw.split(b"\0"):
+    for item in items:
         k, _, v = item.partition(b"=")
         if k.decode(errors="replace") in keys:
             out[k.decode()] = v.decode(errors="replace")
@@ -190,6 +290,9 @@ def proc_env_keys(pid, keys):
 
 
 def proc_cmdline(pid):
+    if DARWIN:
+        args = darwin_procargs(pid)
+        return [a for a in args[0] if a] if args else []
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
@@ -197,14 +300,30 @@ def proc_cmdline(pid):
     return [a.decode(errors="replace") for a in raw.split(b"\0") if a]
 
 
+# struct proc_vnodepathinfo: pvi_cdir is a vnode_info (152 bytes) then a MAXPATHLEN path,
+# followed by the same pair for pvi_rdir.
+_VNODE_INFO_SIZE, _MAXPATHLEN = 152, 1024
+
+
 def proc_cwd(pid):
-    try:
-        return os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
+    if not DARWIN:
+        try:
+            return os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            return ""
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    size = 2 * (_VNODE_INFO_SIZE + _MAXPATHLEN)
+    buf = ctypes.create_string_buffer(size)
+    if libproc.proc_pidinfo(pid, 9, ctypes.c_uint64(0), buf, size) != size:  # PROC_PIDVNODEPATHINFO
         return ""
+    path = buf.raw[_VNODE_INFO_SIZE:_VNODE_INFO_SIZE + _MAXPATHLEN]
+    return path.split(b"\0", 1)[0].decode(errors="replace")
 
 
 def proc_tty(pid):
+    if DARWIN:
+        tty = ps_field(pid, "tty")
+        return f"/dev/{tty}" if tty and tty != "??" else "?"
     try:
         return os.readlink(f"/proc/{pid}/fd/0")
     except OSError:
@@ -229,7 +348,14 @@ def flag_value(argv, *names):
 
 
 def proc_started_at(pid):
-    """Process start as epoch seconds (boot time + /proc stat start ticks)."""
+    """Process start as epoch seconds: on Linux boot time + /proc stat start ticks, on
+    macOS the UTC lstart (whole seconds; socket_owned_by allows one second of slack)."""
+    if DARWIN:
+        try:
+            return float(calendar.timegm(time.strptime(proc_start(pid) or "",
+                                                       "%a %b %d %H:%M:%S %Y")))
+        except ValueError:
+            return 0.0
     ticks = proc_start(pid)
     try:
         btime = next(int(l.split()[1]) for l in open("/proc/stat") if l.startswith("btime "))
@@ -283,7 +409,7 @@ def read_index_file(config_dir, pid):
 def read_index(config_dir, pid):
     """sessions/<pid>.json, only if it belongs to the process now holding that pid."""
     meta = read_index_file(config_dir, pid)
-    if not meta or str(meta.get("procStart")) != str(proc_start(pid)):
+    if not meta or " ".join(str(meta.get("procStart")).split()) != str(proc_start(pid)):
         return None
     return meta
 
@@ -494,6 +620,26 @@ def launch_env(prof):
 
 def claude_bin(env):
     return shutil.which("claude", path=env.get("PATH")) or str(HOME / ".local/bin/claude")
+
+
+def run_bounded(argv, seconds, input=None, **kw):
+    """subprocess.run with output captured and a hard limit, as `timeout --kill-after=15`
+    would give (that binary is not on macOS): SIGTERM after `seconds`, SIGKILL 15 s later.
+    Without `input` the child's stdin is /dev/null."""
+    stdin = subprocess.PIPE if input is not None else subprocess.DEVNULL
+    with subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, **kw) as p:
+        try:
+            out, err = p.communicate(input, timeout=seconds)
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            try:
+                out, err = p.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out, err = p.communicate()
+            return subprocess.CompletedProcess(argv, 124, out, f"{err or ''}\ntimed out after {seconds} s")
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
 
 def open_tab(prof, inner, dry):
@@ -1020,10 +1166,7 @@ def stale_sockets(prof, entries):
 def idle_spares(prof):
     cfg = os.path.realpath(prof.config_dir)
     out = []
-    for p in Path("/proc").iterdir():
-        if not p.name.isdigit():
-            continue
-        pid = int(p.name)
+    for pid in all_pids():
         if not is_spare(proc_cmdline(pid)) or proc_config_dir(pid) != cfg:
             continue
         if not read_index(prof.config_dir, pid):  # a claimed spare is a real session
@@ -1070,6 +1213,15 @@ TERMINALS = (("ptyxis", "ptyxis --tab -- {sh} -ic '{cmd}; exec {sh}'"),
              ("kitty", "kitty {sh} -ic '{cmd}; exec {sh}'"),
              ("wezterm", "wezterm cli spawn -- {sh} -ic '{cmd}; exec {sh}'"),
              ("alacritty", "alacritty -e {sh} -ic '{cmd}; exec {sh}'"))
+# macOS: AppleScript gets {cmd} as its argument and types it into the new tab's (or
+# window's) own login shell, which is interactive, so the launcher exists there.
+ITERM_TERMINAL = ("osascript -e 'on run argv' -e 'tell application \"iTerm\"'"
+                  " -e 'if (count of windows) is 0 then' -e 'create window with default profile'"
+                  " -e 'else' -e 'tell current window to create tab with default profile'"
+                  " -e 'end if' -e 'tell current session of current window to write text (item 1 of argv)'"
+                  " -e 'end tell' -e 'end run' '{cmd}'")
+MAC_TERMINAL = ("osascript -e 'on run argv' -e 'tell application \"Terminal\"'"
+                " -e 'activate' -e 'do script (item 1 of argv)' -e 'end tell' -e 'end run' '{cmd}'")
 
 
 @dataclass(frozen=True)
@@ -1090,10 +1242,7 @@ def running_config_dirs():
     """CLAUDE_CONFIG_DIR of every running claude process (unset means ~/.claude). Only that
     variable is read; another user's process has an unreadable environ and is skipped."""
     out = []
-    for p in Path("/proc").iterdir():
-        if not p.name.isdigit():
-            continue
-        pid = int(p.name)
+    for pid in all_pids():
         argv = proc_cmdline(pid)
         if not looks_like_claude(argv) or is_spare(argv):
             continue
@@ -1229,10 +1378,14 @@ def login_shell():
 
 
 def detect_terminal():
-    """A [terminal] command template: a tmux window inside tmux, else the first terminal on
-    PATH that opens a tab from the command line, else "" (commands get printed)."""
+    """A [terminal] command template: a tmux window inside tmux; on macOS an iTerm tab if
+    iTerm is installed, else a Terminal.app window; else the first terminal on PATH that
+    opens a tab from the command line, else "" (commands get printed)."""
     if os.environ.get("TMUX"):
         tmpl = TMUX_TERMINAL
+    elif DARWIN:
+        iterm = any(Path(d, "iTerm.app").is_dir() for d in ("/Applications", HOME / "Applications"))
+        tmpl = ITERM_TERMINAL if iterm else MAC_TERMINAL
     else:
         tmpl = next((t for prog, t in TERMINALS if shutil.which(prog)), "")
     return tmpl.replace("{sh}", login_shell())      # not format(): {cmd} must survive
@@ -1284,7 +1437,7 @@ def init_config_text(found, default, terminal, launchers):
         lines += ["# How a tab is opened for interactive sessions and `attach`; see docs/CONFIG.md.",
                   f"command = {toml_value(terminal)}"]
     else:
-        example = TERMINALS[0][1].replace("{sh}", login_shell())
+        example = (ITERM_TERMINAL if DARWIN else TERMINALS[0][1]).replace("{sh}", login_shell())
         lines += ["# No terminal found that opens a tab from the command line, so the commands are",
                   "# printed for you to paste. To open tabs instead, set one, for example:",
                   f"# command = {toml_value(example)}"]
@@ -1443,8 +1596,9 @@ def profile_help():
 
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--profile", choices=sorted(CONFIG.profiles) if CONFIG else None,
-                        default=argparse.SUPPRESS, help=profile_help())
+    # No choices=: with `send --host` it names a profile of the other machine's config.
+    # get_profile() checks it against this config everywhere else.
+    common.add_argument("--profile", default=argparse.SUPPRESS, help=profile_help())
     ap = argparse.ArgumentParser(prog="sessions", parents=[common],
                                  description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd")
@@ -1465,6 +1619,7 @@ def build_parser():
     sub.add_parser("sync", parents=[common], help="refresh last_session_id/last_pid from live sessions")
     sub.add_parser("doctor", parents=[common], help="stale sockets, idle spares, transcript checks")
     add_send_parser(sub, common)
+    add_relay_parsers(sub)
     return ap
 
 
@@ -1511,43 +1666,217 @@ def add_register_parser(sub, common):
     reg.add_argument("--mode", choices=MODES)
 
 RELAY_MODEL = "haiku"
+AGENT_LABEL = f"com.kempbell.{NAME}.relay"
+AGENT_GRACE = 60             # seconds a queued request may wait beyond its relay timeout
 
 
 def cmd_send(args):
     """Relay one message into a session of ANOTHER profile: a one-shot `claude -p` run under
     that profile whose only tools are ListAgents and SendMessage. Bridges the per-config-dir
-    wall between accounts (profiles). Cents per message, 10-20 s."""
-    prof = get_profile(args)
+    wall between accounts (profiles). Cents per message, 10-20 s. With --host the same
+    command runs on another machine over ssh."""
     text = sys.stdin.read() if args.message == "-" else args.message
     text = text.strip()
     if not text:
         sys.exit("empty message")
     sender = args.sender or os.environ.get("SWEEP_JOB") or "sessions"
-    summary = (args.summary or text.splitlines()[0])[:80]
-    body = f"From {sender} (via `sessions --profile {prof.name} send`): {text}"
+    if args.host:
+        return send_remote(args, text, sender)
+    prof = get_profile(args)
+    if args.dry_run:
+        print(f"[dry-run] profile={prof.name} to={args.name} from={sender}\n"
+              f"{relay_body(prof, text, sender)}")
+        return 0
+    req = {"profile": prof.name, "name": args.name, "text": text, "sender": sender,
+           "summary": args.summary or "", "budget": args.budget, "timeout": args.timeout,
+           "queued_at": time.time()}
+    rc, out = relay_via_agent(req) if DARWIN and os.environ.get("SSH_CONNECTION") else relay(prof, req)
+    print(out)
+    return rc
+
+
+def relay_body(prof, text, sender):
+    return f"From {sender} (via `sessions --profile {prof.name} send`): {text}"
+
+
+def relay(prof, req):
+    """Deliver one request with a `claude -p` run under prof: (exit code, its output line)."""
+    name, sender = req["name"], req["sender"]
+    summary = (req["summary"] or req["text"].splitlines()[0])[:80]
     prompt = (
         "You are a one-shot message relay. Do exactly this and nothing else.\n"
         "1. Call ListAgents.\n"
-        f"2. If a peer session named exactly {args.name!r} is listed, call SendMessage with "
-        f"to={args.name!r}, summary={summary!r}, and message set to the text between the "
+        f"2. If a peer session named exactly {name!r} is listed, call SendMessage with "
+        f"to={name!r}, summary={summary!r}, and message set to the text between the "
         "<<< and >>> markers below, verbatim, including its first line.\n"
-        f"3. End with one line: 'DELIVERED to {args.name}' or, if it is not listed, "
-        f"'NOT FOUND: {args.name}; peers: <the names you saw>'. Never send to another session.\n"
-        f"<<<\n{body}\n>>>\n")
-    if args.dry_run:
-        print(f"[dry-run] profile={prof.name} to={args.name} from={sender}\n{body}")
-        return 0
+        f"3. End with one line: 'DELIVERED to {name}' or, if it is not listed, "
+        f"'NOT FOUND: {name}; peers: <the names you saw>'. Never send to another session.\n"
+        f"<<<\n{relay_body(prof, req['text'], sender)}\n>>>\n")
     env = launch_env(prof)
-    argv = ["timeout", "--kill-after=15", str(args.timeout), claude_bin(env), "-p", prompt,
+    argv = [claude_bin(env), "-p", prompt,
             "--model", RELAY_MODEL, "--name", f"relay-{sender}"[:40],
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--tools", "SendMessage,ListAgents", "--allowedTools", "SendMessage", "ListAgents",
             "--strict-mcp-config", "--no-session-persistence", "--output-format", "text",
-            "--max-budget-usd", str(args.budget)]
-    r = subprocess.run(argv, cwd=str(HOME), env=env, capture_output=True, text=True)
+            "--max-budget-usd", str(req["budget"])]
+    r = run_bounded(argv, int(req["timeout"]), cwd=str(HOME), env=env)
     out = (r.stdout or "").strip()
+    return (0 if "DELIVERED" in out else 1), out or (r.stderr or "").strip()[-400:]
+
+
+def this_host():
+    return socket.gethostname().split(".")[0]
+
+
+def send_remote(args, text, sender):
+    """`sessions send` on the machine of a [hosts.<name>] table, over ssh. The text goes on
+    stdin; the remote prints DELIVERED or NOT FOUND and its exit code comes back. --profile
+    names a profile of the remote config (absent: its default). --dry-run runs the remote's
+    dry run, which checks the connection, its config and the profile, and sends nothing."""
+    host = CONFIG.hosts.get(args.host)
+    if not host:
+        have = f"the config has {or_list(CONFIG.hosts)}" if CONFIG.hosts else "the config has none"
+        sys.exit(f"unknown host {args.host!r} ({have}; see [hosts.<name>] in docs/CONFIG.md)")
+    remote = ["--profile", args.profile] if getattr(args, "profile", None) else []
+    remote += ["send", args.name, "-", "--from", f"{sender}@{this_host()}",
+               "--budget", str(args.budget), "--timeout", str(args.timeout)]
+    remote += (["--summary", args.summary] if args.summary else []) + (["--dry-run"] if args.dry_run else [])
+    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host.ssh,
+            f"{host.sessions} {shlex.join(remote)}"]
+    r = run_bounded(argv, args.timeout + AGENT_GRACE + 30, input=text)
+    out = (r.stdout or "").strip()
+    if r.returncode == 255 and not out:
+        print(f"ssh to {host.name} ({host.ssh}) failed: {(r.stderr or '').strip()[-300:]}")
+        return 1
     print(out or (r.stderr or "").strip()[-400:])
-    return 0 if "DELIVERED" in out else 1
+    return r.returncode
+
+
+# ------------------------------------------------------- macOS relay agent
+# The login Keychain, where Claude Code keeps its credentials on macOS, is locked to ssh
+# sessions, so a `claude -p` started over ssh is not logged in. A LaunchAgent runs in the
+# GUI login session instead: `send` over ssh queues the request, the agent delivers it.
+
+def queue_dirs():
+    base = CONFIG.path.parent
+    return base / "relay-queue", base / "relay-results"
+
+
+def agent_plist():
+    return HOME / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
+
+
+def agent_log():
+    return CONFIG.path.parent / "relay-agent.log"
+
+
+def write_json_private(path, data):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def relay_via_agent(req):
+    """Queue req for the relay agent and wait for its result."""
+    if not agent_plist().exists():
+        return 1, ("NOT SENT: over ssh on macOS claude cannot read its login from the Keychain; "
+                   "run `sessions relay-agent` once on this Mac to install the agent that relays for ssh")
+    queue, results = queue_dirs()
+    private_dir(queue)
+    private_dir(results)
+    rid = uuid.uuid4().hex
+    staged = results / f"{rid}.queued"
+    write_json_private(staged, req)
+    os.replace(staged, queue / f"{rid}.json")       # same filesystem: appears whole
+    out_file = results / f"{rid}.out"
+    deadline = time.time() + int(req["timeout"]) + AGENT_GRACE
+    while time.time() < deadline:
+        if out_file.exists():
+            res = json.loads(out_file.read_text())
+            out_file.unlink()
+            return res["rc"], res["out"]
+        time.sleep(0.5)
+    return 1, f"NOT CONFIRMED: the relay agent gave no result in time; see {tilde(agent_log())}"
+
+
+def relay_request(path):
+    try:
+        req = json.loads(path.read_text())
+        prof = CONFIG.profiles[req["profile"]]
+        if time.time() - float(req["queued_at"]) > int(req["timeout"]) + AGENT_GRACE:
+            return 1, "NOT SENT: the request expired in the queue"   # its sender gave up
+        return relay(prof, req)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return 1, f"NOT SENT: bad request ({e!r})"
+
+
+def cmd_relay_inbox(args):
+    """Run by the relay agent while the queue dir is not empty: deliver each request, oldest
+    first, and leave its result where the waiting `send` looks for it."""
+    queue, results = queue_dirs()
+    private_dir(results)
+    pending = []
+    for f in queue.glob("*.json"):
+        try:
+            pending.append((f.stat().st_mtime, f))
+        except OSError:
+            continue
+    for _, f in sorted(pending):
+        work = results / f"{f.stem}.req"
+        try:
+            os.replace(f, work)                     # out of the queue, so launchd stops
+        except OSError:
+            continue
+        rc, out = relay_request(work)
+        work.unlink(missing_ok=True)
+        write_json_private(results / f"{f.stem}.out", {"rc": rc, "out": out})
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {f.stem[:8]} rc={rc} {(out.splitlines() or [''])[0]}",
+              flush=True)
+    for old in results.glob("*.out"):               # results nobody waited for
+        if time.time() - old.stat().st_mtime > 86400:
+            old.unlink(missing_ok=True)
+    return 0
+
+
+def cmd_relay_agent(args):
+    """Install the relay LaunchAgent (macOS), or remove it with --remove."""
+    if not DARWIN:
+        sys.exit("relay-agent is for macOS; on Linux `send` works over ssh as it is")
+    plist, domain = agent_plist(), f"gui/{os.getuid()}"
+    if args.remove:
+        if not args.dry_run:
+            subprocess.run(["launchctl", "bootout", f"{domain}/{AGENT_LABEL}"], capture_output=True)
+            plist.unlink(missing_ok=True)
+        print(f"{'[dry-run] would remove' if args.dry_run else 'removed'} {tilde(plist)}")
+        return 0
+    queue, _ = queue_dirs()
+    text = plistlib.dumps({
+        "Label": AGENT_LABEL,
+        "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "relay-inbox"],
+        "QueueDirectories": [str(queue)],
+        "EnvironmentVariables": {"SESSIONS_CONFIG": str(CONFIG.path),
+                                 "PATH": f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"},
+        "StandardOutPath": str(agent_log()), "StandardErrorPath": str(agent_log())}).decode()
+    if args.dry_run:
+        print(f"[dry-run] would write {tilde(plist)} and load it into {domain}:\n{text}")
+        return 0
+    private_dir(queue)
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_text(text)
+    subprocess.run(["launchctl", "bootout", f"{domain}/{AGENT_LABEL}"], capture_output=True)
+    for _ in range(5):                              # bootout finishes asynchronously
+        r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+        if r.returncode == 0:
+            break
+        time.sleep(1)
+    else:
+        sys.exit(f"launchctl bootstrap {domain} {tilde(plist)} failed: {r.stderr.strip()}")
+    print(f"installed {tilde(plist)}: a `send` arriving over ssh is queued in {tilde(queue)} and "
+          f"delivered from your login session. Log: {tilde(agent_log())}")
+    print(f"It runs {sys.executable} and {Path(__file__).resolve()}; "
+          "run `sessions relay-agent` again after moving or upgrading either.")
+    return 0
 
 
 def add_send_parser(sub, common):
@@ -1556,16 +1885,25 @@ def add_send_parser(sub, common):
     snd.add_argument("name", help="target session name as its own ListAgents shows it")
     snd.add_argument("message", help="the text, or - to read stdin")
     snd.add_argument("--from", dest="sender", help="who is writing (default: $SWEEP_JOB or 'sessions')")
+    snd.add_argument("--host", help="send on another machine, a [hosts.<name>] of the config, over ssh")
     snd.add_argument("--summary")
     snd.add_argument("--budget", type=float, default=0.5)
     snd.add_argument("--timeout", type=int, default=150)
     snd.add_argument("--dry-run", action="store_true")
 
 
+def add_relay_parsers(sub):
+    agent = sub.add_parser("relay-agent", help="macOS: install the LaunchAgent that relays a `send` arriving over ssh")
+    agent.add_argument("--remove", action="store_true", help="unload and delete it instead")
+    agent.add_argument("--dry-run", action="store_true")
+    sub.add_parser("relay-inbox", help="(run by the relay agent) deliver the queued requests")
+
+
 HANDLERS = {None: cmd_status, "status": cmd_status, "up": cmd_up, "new": cmd_new,
             "attach": cmd_attach, "open": cmd_attach, "register": cmd_register,
             "seed": cmd_seed, "unregister": cmd_unregister, "sync": cmd_sync,
-            "doctor": cmd_doctor, "send": cmd_send}
+            "doctor": cmd_doctor, "send": cmd_send, "relay-agent": cmd_relay_agent,
+            "relay-inbox": cmd_relay_inbox}
 
 
 def wants_init(argv):

@@ -10,8 +10,8 @@ Every session process dies on a reboot or logout, but its transcript survives on
 
 ## Requirements
 
-- Linux (it reads `/proc` and `/run/user/<uid>`).
-- Python 3.11 or newer (for `tomllib`). No other dependencies.
+- Linux or macOS. On Linux it reads `/proc` and `/run/user/<uid>`; on macOS, `sysctl`, `libproc`, `ps` and `/tmp/cc-socks`.
+- Python 3.11 or newer (for `tomllib`). No other dependencies. On macOS that is usually Homebrew's, since `/usr/bin/python3` is 3.9.
 - Claude Code with background sessions (`claude --bg`, `claude attach`).
 - Optional: a terminal that can open a tab from the command line, for interactive sessions.
 
@@ -22,7 +22,7 @@ git clone https://github.com/Kempbell/sessionctl
 sessionctl/install.sh
 ```
 
-`install.sh` links `sessions`, and the same tool as `sessionctl`, into `~/.local/bin` (or `$SESSIONCTL_BIN_DIR`), then runs `sessions init`. Init writes the config from what your machine has: one profile per Claude Code config dir it finds in `~/.claude`, `~/.claude-*` and the environment of running `claude` processes, each with the launcher your shell rc already defines for it or, when there is none, a generated one in `launchers.sh` next to the config, plus the terminal it detects for opening tabs. It shows you the whole plan and asks before it writes anything. `--dry-run` prints the plan only, `--yes` skips the questions, and `--force` replaces an existing config, keeping a `.bak` copy. `install.sh` passes these through.
+`install.sh` links `sessions`, and the same tool as `sessionctl`, into `~/.local/bin` (or `$SESSIONCTL_BIN_DIR`), then runs `sessions init`. Init writes the config from what your machine has: one profile per Claude Code config dir it finds in `~/.claude`, `~/.claude-*` and the environment of running `claude` processes, each with the launcher your shell rc already defines for it or, when there is none, a generated one in `launchers.sh` next to the config, plus the terminal it detects for opening tabs (on macOS an iTerm tab, or a Terminal.app window when iTerm is not installed). It shows you the whole plan and asks before it writes anything. `--dry-run` prints the plan only, `--yes` skips the questions, and `--force` replaces an existing config, keeping a `.bak` copy. `install.sh` passes these through.
 
 Or hand the clone to your agent: `AGENTS.md` is the same procedure written for it.
 
@@ -54,6 +54,7 @@ Run the same three with `--profile <name>` for each other account.
 - `sessions seed [--dry-run]`: register every unregistered live session from its state file, purpose left empty.
 - `sessions unregister <name>`: remove the registry entry only. The session is untouched.
 - `sessions doctor`: stale sockets, idle warm spares, parked sessions and missing transcripts. Read-only; it deletes nothing.
+- `sessions relay-agent [--remove] [--dry-run]`: macOS only. Install (or remove) the LaunchAgent that delivers a `send` arriving over ssh; see Between machines.
 
 `send`, the relay between accounts, has its own section below.
 
@@ -81,6 +82,19 @@ echo "longer text" | sessions --profile <x> send <Name> - --from <YourName>
 It runs a one-shot `claude -p` under profile `<x>` whose only tools are `ListAgents` and `SendMessage`, with no MCP servers, the haiku model and a budget cap. That run delivers the text verbatim to the session named `<Name>`, prefixed with who sent it, and prints `DELIVERED to <Name>` (exit 0) or `NOT FOUND: <Name>; peers: ...` (exit 1). A message costs cents and takes 10 to 20 seconds. Any session can call it from Bash, so it works in both directions: a session in account A reaches account B with `--profile B`, and B answers with `--profile A`. Options: `--summary`, `--budget` (default 0.5 USD), `--timeout` (default 150 s) and `--dry-run`, which prints the message without sending. The sender defaults to `$SWEEP_JOB` or `sessions`.
 
 The tool does not restrict which profile `send` may reach. Which accounts should talk to each other is a policy you keep yourself.
+
+### Between machines
+
+`--host <name>` runs the same `send` on another machine over ssh:
+
+```sh
+sessions send <Name> "the message" --host aipa --from <YourName>
+sessions --profile mylio send <Name> - --host aipa --from <YourName> < notes.txt
+```
+
+`<name>` is a `[hosts.<name>]` table in the config, which names the ssh destination and how a non-interactive ssh shell there runs `sessions` (see `docs/CONFIG.md`). The text travels on stdin, the sender arrives as `<from>@<this machine's short hostname>`, and the remote's `DELIVERED` or `NOT FOUND` line and exit code come back. `--profile` names a profile of the remote config; without it the remote uses its default. `--dry-run` runs the remote's dry run, which checks the connection, its config and the profile and sends nothing. ssh runs with `BatchMode=yes`, so the key must already be authorized there.
+
+macOS needs one more piece on the receiving side. Claude Code keeps its login in the macOS Keychain, which is locked to ssh sessions, so a `claude -p` started over ssh is not logged in. Run `sessions relay-agent` once on the Mac. It installs a LaunchAgent that runs in your GUI login session. A `send` that arrives over ssh (`SSH_CONNECTION` is set) then writes its request into `relay-queue/` next to the config, launchd starts `sessions relay-inbox` for it, and the waiting `send` prints the agent's result. A request older than its timeout plus 60 seconds is dropped instead of delivered late. The Mac has to be logged in, and reachable from the sender. Linux needs no agent.
 
 ## Charters
 

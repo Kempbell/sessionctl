@@ -32,6 +32,10 @@ launcher = "claude-work"
 
 [terminal]
 command = "ptyxis --tab -- zsh -ic '{cmd}; exec zsh'"
+
+[hosts.laptop]
+ssh = "laptop"
+sessions = "/opt/homebrew/bin/python3 ~/.local/bin/sessions"
 ```
 
 ## Top level
@@ -82,6 +86,23 @@ which runs `ptyxis --tab -- zsh -ic '<cmd>; exec zsh'`. Inside a running tmux se
 command = "tmux new-window zsh -ic '{cmd}; exec zsh'"
 ```
 
+On macOS, `init` writes an AppleScript template that hands `{cmd}` to the script as its argument and types it into a new iTerm tab (a new Terminal.app window when iTerm is not installed). The tab's own login shell is interactive, so there is no `zsh -ic` around `{cmd}`. The first run asks for permission to control iTerm (System Settings, Privacy & Security, Automation).
+
+```toml
+command = "osascript -e 'on run argv' -e 'tell application \"iTerm\"' -e 'if (count of windows) is 0 then' -e 'create window with default profile' -e 'else' -e 'tell current window to create tab with default profile' -e 'end if' -e 'tell current session of current window to write text (item 1 of argv)' -e 'end tell' -e 'end run' '{cmd}'"
+```
+
+## `[hosts.<name>]`
+
+Other machines that `sessions send --host <name>` reaches. Optional; `init` writes none. All values are strings.
+
+| key | required | meaning |
+|---|---|---|
+| `ssh` | yes | The ssh destination: a `Host` from `~/.ssh/config`, or `user@host`. ssh runs with `BatchMode=yes`, so its key must already be authorized there. |
+| `sessions` | no | The command a non-interactive ssh shell on that machine runs for this tool. It is inserted as written, so `~` expands there. Default `sessions`, which is often not on that `PATH`: use `~/.local/bin/sessions`, and on macOS put Homebrew's Python in front (`/opt/homebrew/bin/python3 ~/.local/bin/sessions`), since the `/usr/bin/python3` an ssh shell finds is too old. |
+
+A Mac on the receiving end also needs `sessions relay-agent` run once on it (README, Between machines).
+
 ## Paths
 
 Every path value (`config_dir`, `registry`, `charters`, `secrets_mount`):
@@ -128,6 +149,7 @@ The file is read on every run, and any of these stops the command with a message
 - a profile lacks `config_dir`, `registry`, `charters` or `launcher`, or a value is not a string
 - `default_profile` names no profile
 - `[terminal] command` is set but has no `{cmd}`
+- a `[hosts.<name>]` table lacks `ssh`, or a value is not a string
 
 An unknown profile in `--profile` or `SESSIONS_PROFILE` is an error too. Unknown keys are ignored.
 

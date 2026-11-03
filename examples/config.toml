@@ -27,3 +27,8 @@ launcher = "claude-work"
 # exists; "; exec zsh" keeps the tab open. Leave it out to have commands printed instead.
 command = "ptyxis --tab -- zsh -ic '{cmd}; exec zsh'"
 # command = "tmux new-window zsh -ic '{cmd}; exec zsh'"
+
+# Optional: other machines `sessions send --host <name>` reaches over ssh.
+# [hosts.laptop]
+# ssh = "laptop"                                               # a Host in ~/.ssh/config
+# sessions = "/opt/homebrew/bin/python3 ~/.local/bin/sessions"  # how ssh runs it there

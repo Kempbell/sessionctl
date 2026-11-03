@@ -1,6 +1,6 @@
 # How it works
 
-`sessions` knows nothing a Claude Code session does not leave lying around. It reads a few pieces of per-session metadata that Claude Code writes, plus `/proc`, and it launches `claude` with ordinary command-line flags. None of these pieces is a documented interface, so this page lists every one it depends on. If a Claude Code update breaks discovery or relaunch, start here.
+`sessions` knows nothing a Claude Code session does not leave lying around. It reads a few pieces of per-session metadata that Claude Code writes, plus the process table (`/proc` on Linux; `sysctl`, `libproc` and `ps` on macOS), and it launches `claude` with ordinary command-line flags. None of these pieces is a documented interface, so this page lists every one it depends on. If a Claude Code update breaks discovery or relaunch, start here.
 
 Below, `<config>` is a profile's `config_dir` (the account's `CLAUDE_CONFIG_DIR`) and `<uid>` is your numeric user id.
 
@@ -10,9 +10,9 @@ Below, `<config>` is a profile's `config_dir` (the account's `CLAUDE_CONFIG_DIR`
 
 Claude Code writes one JSON file per running session process. The tool uses these fields: `sessionId`, `name`, `cwd`, `kind` (`interactive` or `bg`), `status`, `jobId`, `parkedJobId` and `procStart`.
 
-A state file can outlive its process, and Linux reuses pids, so a file only counts when its `procStart` equals field 22 of `/proc/<pid>/stat` (the start time of the process now holding that pid). Otherwise it is ignored as stale.
+A state file can outlive its process, and pids get reused, so a file only counts when its `procStart` equals the start time of the process now holding that pid. Otherwise it is ignored as stale. On Linux `procStart` is field 22 of `/proc/<pid>/stat` (clock ticks). On macOS it is a date string such as `Tue Nov  3 14:58:56 2026`, which matches `ps -o lstart= -p <pid>` run with `TZ=UTC` and `LC_ALL=C`; whitespace is collapsed on both sides before comparing.
 
-### The socket directory: `/run/user/<uid>/cc-socks/<pid>.sock`
+### The socket directory: `/run/user/<uid>/cc-socks/<pid>.sock` (macOS: `/tmp/cc-socks/<pid>.sock`)
 
 Each session process creates a socket named after its pid. The tool uses only the names (as candidate pids) and their modification times. A socket counts as owned by the live process only if it was modified after that process started (with one second of slack); an older one is left over from an earlier process with the same pid. Sockets are never opened, and never deleted.
 
@@ -25,6 +25,13 @@ For each candidate pid (from the socket names and the state file names):
 - `/proc/<pid>/stat` and the `btime` line of `/proc/stat`: when the process started.
 - `/proc/<pid>/cwd`: the working directory, when the state file has none.
 - `/proc/<pid>/fd/0`: the tty of an interactive session, printed by `attach`.
+
+On macOS, which has no `/proc`, the same facts come from:
+
+- `sysctl` `KERN_PROCARGS2`: the argv and environment of a process, readable for your own processes only. The environment is filtered to the same two variables.
+- `libproc` `proc_pidinfo(PROC_PIDVNODEPATHINFO)`: the working directory.
+- `ps -o lstart=` (in UTC) and `ps -o tty=`: start time and tty. `ps -axo pid=` lists every pid for `doctor` and `init`.
+- `kill(pid, 0)`: whether a pid exists. Signal 0 checks existence and delivers nothing.
 
 `doctor` and `init` also read the command line of every process: `doctor` to find warm spares, `init` to find `claude` processes, whose `CLAUDE_CONFIG_DIR` it then reads as above.
 
@@ -65,7 +72,11 @@ The environment for everything launched directly: the calling process's environm
 | `new --mode bg` | `claude --bg --name <Name> [--permission-mode PM] [--model M] "<charter text>"` in `--cwd`, directly. The first 8-hex-digit token in its output is taken as the job id; the tool then polls for up to 20 seconds for a new live session with that job id, session id prefix or name, and registers it. |
 | `new --mode interactive` | a terminal tab running `cd <cwd> && <launcher> --name <Name> [...] "$(cat <charters>/<Name>.md)"` |
 | `attach` | a terminal tab running `<launcher> attach <job id or first 8 of the session id>` |
-| `send` | `timeout --kill-after=15 <timeout> claude -p <relay prompt> --model haiku --name relay-<sender> --permission-mode dontAsk --permission-prompts none --tools SendMessage,ListAgents --allowedTools SendMessage ListAgents --strict-mcp-config --no-session-persistence --output-format text --max-budget-usd <budget>` in `~`, directly |
+| `send` | `claude -p <relay prompt> --model haiku --name relay-<sender> --permission-mode dontAsk --permission-prompts none --tools SendMessage,ListAgents --allowedTools SendMessage ListAgents --strict-mcp-config --no-session-persistence --output-format text --max-budget-usd <budget>` in `~`, directly, with stdin from `/dev/null`. It gets SIGTERM after `--timeout` seconds and SIGKILL 15 seconds later, as `timeout --kill-after=15` would give; the tool does that itself because macOS has no `timeout`. |
+| `send --host <h>` | `ssh -o BatchMode=yes -o ConnectTimeout=10 <ssh> '<sessions> [--profile P] send <Name> - --from <sender>@<hostname> --budget B --timeout T [--summary S] [--dry-run]'` with the text on stdin, bounded to `--timeout` plus 90 seconds |
+| `send` over ssh on macOS | nothing directly: the request goes to the relay agent's queue (below), and `send` waits up to `--timeout` plus 60 seconds for its result |
+| `relay-inbox` (macOS, started by launchd) | the `send` relay above, once per queued request, oldest first |
+| `relay-agent` (macOS) | `launchctl bootout gui/<uid>/com.kempbell.sessionctl.relay`, then `launchctl bootstrap gui/<uid> <plist>`; with `--remove`, the bootout only |
 
 A charter is passed as the positional prompt. A charter that starts with `-` gets a leading newline so it is not parsed as an option, and one over 100,000 bytes is refused.
 
@@ -78,13 +89,17 @@ A charter is passed as the positional prompt. A charter that starts with `-` get
 - The registry's directory and the charters dir, mode 0700, only if they do not exist yet.
 - `init`: the config file and, when some account has no launcher, `launchers.sh` next to it, each written atomically with mode 0600, in a directory created with mode 0700 if it does not exist. With `--force` the old config is renamed to `config.toml.<YYYYmmdd-HHMMSS>.bak` first, and an existing `launchers.sh` with other content is kept the same way. It also appends at most one line to your shell rc, the one that sources `launchers.sh`, and only after you say yes or with `--yes`.
 
-Nothing else. It never writes into a Claude Code config dir or `/run/user/<uid>`.
+- macOS, a `send` that arrives over ssh: its request as `<config dir>/relay-results/<id>.queued`, renamed into `relay-queue/<id>.json` (both dirs 0700, files 0600). It deletes the `.out` result once it has read it.
+- macOS, `relay-inbox`: moves each request out of the queue to `relay-results/<id>.req`, deletes it once delivered, writes `relay-results/<id>.out` (0600), and deletes `.out` files older than a day that nobody collected. It appends one line per request to `relay-agent.log` next to the config: time, request id, exit code and the relay's result line, never the message.
+- macOS, `relay-agent`: `~/Library/LaunchAgents/com.kempbell.sessionctl.relay.plist`, which runs this Python and this checkout's `bin/sessions relay-inbox` whenever `relay-queue/` is not empty, with `SESSIONS_CONFIG` and a `PATH` set. `--remove` deletes it.
+
+Nothing else. It never writes into a Claude Code config dir or the socket directory.
 
 ## What it never does
 
 - Read a transcript or any session contents. Transcripts are checked for existence only.
 - Read any environment variable of another process beyond `CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_SESSION_KIND`.
-- Kill or signal a process. The one exception is the relay that `send` itself starts, which `timeout` ends if it overruns `--timeout`.
+- Kill or signal a process. The one exception is the relay that `send` itself starts, which it ends if it overruns `--timeout`. (macOS checks whether a pid exists with signal 0, which delivers nothing.)
 - Delete sockets, state files, job folders or transcripts. `doctor` only reports.
 - Relaunch a session that is already live.
 - Print a secret. Values from `secrets_mount` stay in the launch environment.
