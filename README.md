@@ -88,8 +88,8 @@ The tool does not restrict which profile `send` may reach. Which accounts should
 `--host <name>` runs the same `send` on another machine over ssh:
 
 ```sh
-sessions send <Name> "the message" --host aipa --from <YourName>
-sessions --profile mylio send <Name> - --host aipa --from <YourName> < notes.txt
+sessions send <Name> "the message" --host laptop --from <YourName>
+sessions --profile work send <Name> - --host laptop --from <YourName> < notes.txt
 ```
 
 `<name>` is a `[hosts.<name>]` table in the config, which names the ssh destination and how a non-interactive ssh shell there runs `sessions` (see `docs/CONFIG.md`). The text travels on stdin, the sender arrives as `<from>@<this machine's short hostname>`, and the remote's `DELIVERED` or `NOT FOUND` line and exit code come back. `--profile` names a profile of the remote config; without it the remote uses its default. `--dry-run` runs the remote's dry run, which checks the connection, its config and the profile and sends nothing. ssh runs with `BatchMode=yes`, so the key must already be authorized there.
