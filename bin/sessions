@@ -187,8 +187,22 @@ def cli(prof):
 def private_dir(d):
     """Create d as 0700 if it does not exist yet; an existing directory is left as it is."""
     if not d.is_dir():
-        d.mkdir(parents=True, exist_ok=True)
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(d, 0o700)
+
+
+def write_private(path, data):
+    """Atomic write of text or bytes, mode 0600 from the moment the file exists, in a 0700
+    directory if it has to be created. A leftover .tmp is removed first, and O_EXCL never
+    follows a symlink planted there."""
+    private_dir(path.parent)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb" if isinstance(data, bytes) else "w") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
 
 
 # ------------------------------------------------------------- process helpers
@@ -548,16 +562,12 @@ def load_registry(prof):
 
 
 def save_registry(prof, entries):
-    private_dir(prof.registry.parent)
     parts = [registry_header(prof)]
     for e in entries:
         parts.append("\n[[session]]\n")
         for k in FIELDS:
             parts.append(f"{k} = {toml_value(e.get(k, 0 if k == 'last_pid' else ''))}\n")
-    tmp = prof.registry.with_suffix(".toml.tmp")
-    tmp.write_text("".join(parts))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, prof.registry)
+    write_private(prof.registry, "".join(parts))
 
 
 def find_entry(entries, name):
@@ -603,7 +613,7 @@ def source_mount(env, mount):
         sourced = {}
     mount_lines = int(sourced.pop("MOUNT_LINES", "0") or 0)
     if mount_lines == 0:
-        print(f"note: {mount.name} added nothing (1Password locked?); launching anyway",
+        print(f"note: {mount.name} added nothing (secrets manager locked?); launching anyway",
               file=sys.stderr)
     return {k: v for k, v in sourced.items() if k not in ("_", "SHLVL")} or env
 
@@ -878,18 +888,21 @@ def new_bg_argv(args, prompt):
     return argv + ([prompt_arg(prompt)] if prompt is not None else [])
 
 
-def new_shell_cmd(args, prof, cwd, charter_dest):
+def new_shell_cmd(args, prof, cwd, charter_dest, prompt):
     flags = (["--bg"] if args.mode == "bg" else []) + option_flags(args.name, args.model,
                                                                    args.permission_mode)
     cmd = f"cd {shlex.quote(cwd)} && {prof.launcher} {shlex.join(flags)}"
-    return cmd + (f' "$(cat {shlex.quote(str(charter_dest))})"' if charter_dest else "")
+    if not charter_dest:
+        return cmd
+    lead = "printf '\\n'; " if prompt_arg(prompt) != prompt else ""   # as prompt_arg does
+    return cmd + f' "$({lead}cat {shlex.quote(str(charter_dest))})"'
 
 
 def copy_charter(prof, src, name):
     private_dir(prof.charters)
     dest = prof.charters / f"{name}.md"
     if Path(src).resolve() != dest.resolve():
-        shutil.copyfile(src, dest)
+        write_private(dest, Path(src).read_bytes())
     os.chmod(dest, 0o600)
     return dest
 
@@ -942,7 +955,7 @@ def cmd_new(args):
     prompt = charter_text(args.charter) if args.charter else None
     dest_preview = prof.charters / f"{args.name}.md" if args.charter else None
     if args.dry_run:
-        return new_dry_run(args, prof, cwd, dest_preview)
+        return new_dry_run(args, prof, cwd, dest_preview, prompt)
     if not (args.yes or ask(f"Start new {args.mode} session {args.name} ({prof.name}) in {tilde(cwd)}?")):
         print("Not started.")
         return 1
@@ -958,14 +971,14 @@ def cmd_new(args):
 def start_new(args, prof, cwd, prompt, dest):
     if args.mode == "bg":
         return start_bg(args, prof, cwd, prompt)
-    open_tab(prof, new_shell_cmd(args, prof, cwd, dest), dry=False)
+    open_tab(prof, new_shell_cmd(args, prof, cwd, dest, prompt), dry=False)
     return ""
 
 
-def new_dry_run(args, prof, cwd, dest):
+def new_dry_run(args, prof, cwd, dest, prompt):
     if dest:
         print(f"[dry-run] would copy {args.charter} -> {dest}")
-    cmd = new_shell_cmd(args, prof, cwd, dest)
+    cmd = new_shell_cmd(args, prof, cwd, dest, prompt)
     if args.mode == "bg":
         print(f"[dry-run] {cmd}")
     else:
@@ -998,7 +1011,7 @@ def cmd_attach(args):
         print(f"{entry['name']} is not running; `{cli(prof)} up {entry['name']}` starts it first.")
         return 1
     short = live.job_id or live.session_id[:8]
-    return open_tab(prof, f"{prof.launcher} attach {short}", args.dry_run)
+    return open_tab(prof, f"{prof.launcher} attach {shlex.quote(short)}", args.dry_run)
 
 
 def attach_interactive(entry, live, prof):
@@ -1495,15 +1508,6 @@ def print_init_plan(found, texts, config, launchers, rc):
         print(f"`sessions init` asks before appending it to {tilde(rc)}.")
 
 
-def write_private(path, text):
-    """Atomic write, mode 0600, in a 0700 directory if it has to be created."""
-    private_dir(path.parent)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-
-
 def write_init(texts, config):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     for p, text in texts.items():
@@ -1771,10 +1775,7 @@ def agent_log():
 
 
 def write_json_private(path, data):
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    write_private(path, json.dumps(data))
 
 
 def relay_via_agent(req):

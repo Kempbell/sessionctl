@@ -6,3 +6,7 @@ __pycache__/
 /config.toml
 /registry*.toml
 /charters/
+
+# A coding agent's local state in a clone: worktrees and personal settings.
+/.claude/worktrees/
+/.claude/settings.local.json
